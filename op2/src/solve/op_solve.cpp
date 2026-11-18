@@ -1,4 +1,5 @@
 #include <op2/solve/solve.h>
+#include <op2/solve/blocks.h>
 
 #include <op2/env.h>
 #include <op_lib_c.h>
@@ -273,13 +274,11 @@ void apply_through(op_solver s, op_apply_fn apply, void *ctx, const double *r, d
 
 namespace {
 
-// The global number of each element of set the rank holds, halo included:
-// its owner's offset plus its index there.
-std::vector<idx_g_t> global_numbers(op_set set, op_map reach, idx_g_t start) {
+// A number for each element of set the rank holds, halo included: the owned
+// ones', and each halo element's as its owner numbers it, through reach.
+std::vector<idx_g_t> held_numbers(op_set set, op_map reach, std::vector<idx_g_t> numbers) {
     const int held = set->size + set->exec_size + set->nonexec_size;
-    std::vector<idx_g_t> numbers(held);
-    for (int i = 0; i < set->size; i++)
-        numbers[i] = start + i;
+    numbers.resize(held);
     if (held == set->size)
         return numbers;
     if (reach == nullptr)
@@ -296,6 +295,25 @@ std::vector<idx_g_t> global_numbers(op_set set, op_map reach, idx_g_t start) {
     op_mpi_wait_all(1, &arg);
     std::memcpy(numbers.data(), gid->data, sizeof(idx_g_t) * held);
     op_free_dat_temp_char(gid);
+    return numbers;
+}
+
+// The global number of each element of set the rank holds, halo included:
+// its owner's offset plus its index there.
+std::vector<idx_g_t> global_numbers(op_set set, op_map reach, idx_g_t start) {
+    std::vector<idx_g_t> numbers(set->size);
+    for (int i = 0; i < set->size; i++)
+        numbers[i] = start + i;
+    return held_numbers(set, reach, std::move(numbers));
+}
+
+// The original (file) number of each element of set the rank owns.
+std::vector<idx_g_t> original_numbers(op_set set) {
+    const idx_g_t *original = op_mpi_original_index(set);
+    const idx_g_t start = op_get_global_set_offset(set);
+    std::vector<idx_g_t> numbers(set->size);
+    for (int i = 0; i < set->size; i++)
+        numbers[i] = original != nullptr ? original[i] : start + i;
     return numbers;
 }
 
@@ -477,32 +495,45 @@ bool diagonal_slot(op_sparsity sp, int I, int s) {
     return sp->rows == sp->cols && s < sp->diag_blocks && sp->diag_col[s] == I;
 }
 
+// f(I, s, diagonal, offd) for each owned slot s of sp, row by row: the
+// diagonal part's, then the off-diagonal part's (offd, with its garray entry
+// at sp->offd_col[s - diag_blocks]).
+template<typename F>
+void owned_slots(op_sparsity sp, F f) {
+    for (int I = 0; I < sp->rows->size; I++) {
+        for (int s = sp->diag_ptr[I]; s < sp->diag_ptr[I + 1]; s++)
+            f(I, s, diagonal_slot(sp, I, s), false);
+        for (int k = sp->offd_ptr[I]; k < sp->offd_ptr[I + 1]; k++)
+            f(I, sp->diag_blocks + k, false, true);
+    }
+}
+
+// Entry (r, c) of slot s of A, in regions as the host holds them.
+double& entry(op_mat A, double *const *regions, int s, bool diagonal, int r, int c) {
+    const Entry& e = A->layout[s];
+    return regions[e[mat::aux] & mat::region_mask][position(e, A->dim, r, c, diagonal)];
+}
+
 // Each slot's block's values, entry k (row major) of slot s at s * d * d + k
 // of blocked, added into A's storage, or (gather) read from it: what
 // untranslated loops reach, which run on the host.
 template<bool Gather>
 void untranslated_pass(op_mat A, double *blocked) {
-    op_sparsity sp = A->sparsity;
-    const int d = A->dim, bs = d * d, nrows = sp->rows->size;
-    auto pass = [&](int s, bool diagonal) {
-        const Entry& e = A->layout[s];
-        double *region = (double *)A->regions[e[mat::aux] & mat::region_mask].data;
+    const int d = A->dim, bs = d * d;
+    double *regions[mat::regions];
+    for (int r = 0; r < mat::regions; r++)
+        regions[r] = (double *)A->regions[r].data;
+    owned_slots(A->sparsity, [&](int, int s, bool diagonal, bool) {
         for (int r = 0; r < d; r++)
             for (int c = 0; c < d; c++) {
-                double& value = region[position(e, d, r, c, diagonal)];
+                double& value = entry(A, regions, s, diagonal, r, c);
                 double& block = blocked[(std::size_t)s * bs + r * d + c];
                 if (Gather)
                     block = value;
                 else
                     value += block;
             }
-    };
-    for (int I = 0; I < nrows; I++) {
-        for (int s = sp->diag_ptr[I]; s < sp->diag_ptr[I + 1]; s++)
-            pass(s, diagonal_slot(sp, I, s));
-        for (int k = sp->offd_ptr[I]; k < sp->offd_ptr[I + 1]; k++)
-            pass(sp->diag_blocks + k, false);
-    }
+    });
 }
 
 // op_mat_storage::untranslated: the blocks one after another, for a loop the
@@ -611,6 +642,59 @@ void borrow(op_mat A, int region, void *data, std::size_t bytes) {
     if (r.data != nullptr)
         fail("matrix %s: region %d set twice", A->name.c_str(), region);
     r = {(char *)data, bytes, false};
+}
+
+Blocks owned_blocks(op_mat A) {
+    op_sparsity sp = A->sparsity;
+    if (A->pending)
+        fail("matrix %s: written by a loop and not assembled", A->name.c_str());
+    Blocks blocks;
+    blocks.name = A->name;
+    blocks.dim = A->dim;
+    blocks.global_rows = sp->global_rows;
+    blocks.global_cols = sp->global_cols;
+
+    // Columns by original number: owned ones', halo ones' (through a pair's
+    // column map, as build found them), and so each garray entry's.
+    op_map reach = nullptr;
+    for (auto& pair : sp->pairs)
+        if (pair.colmap != nullptr)
+            reach = pair.colmap;
+    const std::vector<idx_g_t> rows = original_numbers(sp->rows);
+    const std::vector<idx_g_t> cols = held_numbers(sp->cols, reach, original_numbers(sp->cols));
+    const std::vector<idx_g_t> gid = global_numbers(sp->cols, reach, sp->col_start);
+    std::vector<idx_g_t> garray_original(sp->garray.size(), -1);
+    for (std::size_t J = sp->cols->size; J < gid.size(); J++) {
+        auto at = std::lower_bound(sp->garray.begin(), sp->garray.end(), gid[J]);
+        if (at != sp->garray.end() && *at == gid[J])
+            garray_original[at - sp->garray.begin()] = cols[J];
+    }
+
+    // The regions on the host.
+    std::vector<std::vector<char>> host(mat::regions);
+    double *regions[mat::regions];
+    for (int r = 0; r < mat::regions; r++) {
+        regions[r] = (double *)A->regions[r].data;
+        if (on_device && regions[r] != nullptr) {
+            host[r].resize(A->regions[r].bytes);
+            download(host[r].data(), A->regions[r].data, A->regions[r].bytes);
+            regions[r] = (double *)host[r].data();
+        }
+    }
+
+    const int d = A->dim, owned = sp->diag_blocks + sp->offd_blocks;
+    blocks.rows.reserve(owned);
+    blocks.cols.reserve(owned);
+    blocks.values.reserve((std::size_t)owned * d * d);
+    owned_slots(sp, [&](int I, int s, bool diagonal, bool offd) {
+        blocks.rows.push_back(rows[I]);
+        blocks.cols.push_back(offd ? garray_original[sp->offd_col[s - sp->diag_blocks]]
+                                   : cols[sp->diag_col[s]]);
+        for (int r = 0; r < d; r++)
+            for (int c = 0; c < d; c++)
+                blocks.values.push_back(entry(A, regions, s, diagonal, r, c));
+    });
+    return blocks;
 }
 
 } // namespace op::solve

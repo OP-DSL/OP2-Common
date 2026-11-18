@@ -1435,6 +1435,35 @@ void op_fetch_data_hdf5_file(op_dat dat, char const *file_name) {
   op_fetch_data_hdf5(dat, file_name, dat->name);
 }
 
+#ifdef OP2_SOLVE
+void op_mat_write_hdf5(op_mat A, char const *file) {
+  const op::solve::Blocks blocks = op::solve::owned_blocks(A);
+  op_printf("Writing matrix '%s' to file '%s'\n", blocks.name.c_str(), file);
+
+  MPI_Comm comm;
+  MPI_Comm_dup(OP_MPI_WORLD, &comm);
+  // Every rank must open the file the same way.
+  int exists = file_exist(file);
+  MPI_Allreduce(MPI_IN_PLACE, &exists, 1, MPI_INT, MPI_MIN, comm);
+  hid_t fapl = H5Pcreate(H5P_FILE_ACCESS);
+  H5Pset_fapl_mpio(fapl, comm, MPI_INFO_NULL);
+  hid_t file_id = exists ? H5Fopen(file, H5F_ACC_RDWR, fapl)
+                         : H5Fcreate(file, H5F_ACC_TRUNC, H5P_DEFAULT, fapl);
+  H5Pclose(fapl);
+  if (file_id < 0)
+    op::mpi::fail("op_mat_write_hdf5: could not open or create file '%s'\n", file);
+
+  hid_t dxpl = H5Pcreate(H5P_DATASET_XFER);
+  H5Pset_dxpl_mpio(dxpl, H5FD_MPIO_COLLECTIVE);
+  const idx_g_t count = blocks.rows.size();
+  write_mat_hdf5(blocks, file_id, dxpl, op::mpi::sum_below_rank(count, comm),
+                 op::mpi::sum_over_ranks(count, comm));
+  H5Pclose(dxpl);
+  H5Fclose(file_id);
+  MPI_Comm_free(&comm);
+}
+#endif
+
 void op_fetch_data_hdf5_file_ptr(char *data, const char *file_name) {
   op_dat_entry *item;
   op_dat_entry *tmp_item;

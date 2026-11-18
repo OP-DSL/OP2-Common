@@ -64,6 +64,24 @@ void op_mat_zero(op_mat A);
    them (its preconditioner). */
 void op_mat_assemble(op_mat A);
 
+/* Write A's blocks to an HDF5 file as OP2 objects in a group named as A:
+
+     <A>/rows, <A>/cols    the row and column sets' global sizes
+     <A>/dim               dim
+     <A>/blocks            the number of blocks
+     <A>/block-->row       maps from the blocks to the sets, numbered as
+     <A>/block-->col       their files number them (declaration order)
+     <A>/values            each block's dim * dim values, row major
+
+   so that op_decl_set_hdf5, op_decl_map_hdf5 and op_decl_dat_hdf5 read them
+   back on any number of ranks, and loops adding each block through
+   op_arg_mat rebuild A (the diagonal blocks through one map on both sides, as
+   a format keeping diagonal entries apart needs; apps/c/solve_hdf5). Dats on
+   A's sets written with op_fetch_data_hdf5_file(_path) are numbered the same.
+   Replaces the group if the file has it; collective; needs OP2's HDF5
+   library. */
+void op_mat_write_hdf5(op_mat A, char const *file);
+
 /* A solver for A x = b in A's library, configured as its section of the
    configuration's solver name says. */
 op_solver op_decl_solver(op_mat A, char const *name);

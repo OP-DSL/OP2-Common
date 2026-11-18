@@ -413,6 +413,12 @@ char *op_mat_untranslated(op_arg *arg);
    its own after op_partition. Collective; nothing to do without MPI. */
 void op_mpi_local_objects(void);
 
+/* The original global index (its place in declaration order, as the HDF5
+   files OP2 reads and writes number it) of each element of set the rank owns,
+   or null where that is the rank's offset plus the local index: without MPI,
+   or before op_partition. */
+const idx_g_t *op_mpi_original_index(op_set set);
+
 /* Exchange the halos of args and wait for them, outside of an op_par_loop.
    device is 1 for host, 2 for device, and says where the data is wanted. */
 void op_trigger_halo_exchanges(int device, const char *name, op_set set, int nargs,

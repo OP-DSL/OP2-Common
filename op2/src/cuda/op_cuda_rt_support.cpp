@@ -450,6 +450,8 @@ void op_mpi_barrier() {}
 
 void op_mpi_local_objects(void) {}
 
+const idx_g_t *op_mpi_original_index(op_set) { return NULL; }
+
 void *op_mpi_perf_time(const char *name, double time) {
   (void)name;
   (void)time;

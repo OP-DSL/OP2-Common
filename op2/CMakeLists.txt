@@ -425,6 +425,10 @@ if(HDF5_FOUND)
     add_library(op2_hdf5 ${_op2_hdf5_only_srcs})
     _op2_configure_target(op2_hdf5)
     target_link_libraries(op2_hdf5 PRIVATE ${_op2_hdf5_link_targets})
+    # op_mat_write_hdf5, over the solver layer of the variant linked with it.
+    if(_op2_solve_srcs)
+        target_compile_definitions(op2_hdf5 PRIVATE OP2_SOLVE)
+    endif()
     _op2_register_c(op2_hdf5)
 endif()
 

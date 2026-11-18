@@ -1275,6 +1275,13 @@ void op_mpi_local_objects(void) {
   op_mpi_local_objects_device();
 }
 
+const idx_g_t *op_mpi_original_index(op_set set) {
+  if (OP_part_list == NULL || set->index >= (int)OP_set_halos.size() ||
+      OP_part_list[set->index] == NULL)
+    return NULL;
+  return OP_part_list[set->index]->g_index;
+}
+
 int op_is_root() {
   int my_rank;
   MPI_Comm_rank(OP_MPI_WORLD, &my_rank);

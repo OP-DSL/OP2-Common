@@ -1081,6 +1081,21 @@ void op_fetch_data_hdf5_file(op_dat dat, char const *file_name) {
   op_fetch_data_hdf5(dat, file_name, dat->name);
 }
 
+#ifdef OP2_SOLVE
+void op_mat_write_hdf5(op_mat A, char const *file) {
+  const op::solve::Blocks blocks = op::solve::owned_blocks(A);
+  op_printf("Writing matrix '%s' to file '%s'\n", blocks.name.c_str(), file);
+  hid_t file_id = file_exist(file) ? H5Fopen(file, H5F_ACC_RDWR, H5P_DEFAULT)
+                                   : H5Fcreate(file, H5F_ACC_EXCL, H5P_DEFAULT, H5P_DEFAULT);
+  if (file_id < 0) {
+    op_printf("op_mat_write_hdf5: could not open or create file '%s'\n", file);
+    exit(2);
+  }
+  write_mat_hdf5(blocks, file_id, H5P_DEFAULT, 0, blocks.rows.size());
+  H5Fclose(file_id);
+}
+#endif
+
 void op_fetch_data_hdf5_file_ptr(char *data, const char *file_name) {
   op_dat_entry *item;
   op_dat_entry *tmp_item;

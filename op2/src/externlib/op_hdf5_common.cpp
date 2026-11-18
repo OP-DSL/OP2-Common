@@ -210,3 +210,102 @@ static void create_path(const char *name, hid_t file_id) {
   }
   free(buffer);
 }
+
+#ifdef OP2_SOLVE
+#include <op2/solve/blocks.h>
+
+#include <algorithm>
+#include <climits>
+#include <string>
+
+// A one-element dataset, as OP2 writes a set's size or a constant.
+static void write_value_hdf5(hid_t file_id, hid_t dxpl, const std::string &path, hid_t type,
+                             const void *value) {
+  const hsize_t one = 1;
+  hid_t space = H5Screate_simple(1, &one, NULL);
+  hid_t dset =
+      H5Dcreate2(file_id, path.c_str(), type, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+  H5Dwrite(dset, type, H5S_ALL, H5S_ALL, dxpl, value);
+  H5Dclose(dset);
+  H5Sclose(space);
+}
+
+// A [total, dim] dataset at path, of which this process writes count rows
+// from first.
+static void write_rows_hdf5(hid_t file_id, hid_t dxpl, const std::string &path, hid_t type,
+                            const void *data, hsize_t count, hsize_t dim, hsize_t first,
+                            hsize_t total) {
+  hsize_t dims[2] = {total, dim};
+  hsize_t offset[2] = {first, 0};
+  hsize_t block[2] = {count, dim};
+  hid_t filespace = H5Screate_simple(2, dims, NULL);
+  hid_t memspace = H5Screate_simple(2, block, NULL);
+  hid_t dset =
+      H5Dcreate2(file_id, path.c_str(), type, filespace, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+  if (count > 0) {
+    H5Sselect_hyperslab(filespace, H5S_SELECT_SET, offset, NULL, block, NULL);
+  } else {
+    H5Sselect_none(filespace);
+    H5Sselect_none(memspace);
+  }
+  H5Dwrite(dset, type, memspace, filespace, dxpl, data);
+  H5Dclose(dset);
+  H5Sclose(memspace);
+  H5Sclose(filespace);
+}
+
+// op_mat_write_hdf5's group (op_solve.h): this process's blocks from first
+// of total.
+static void write_mat_hdf5(const op::solve::Blocks &b, hid_t file_id, hid_t dxpl, idx_g_t first,
+                           idx_g_t total) {
+  if (H5Lexists(file_id, b.name.c_str(), H5P_DEFAULT) > 0)
+    H5Ldelete(file_id, b.name.c_str(), H5P_DEFAULT);
+  const std::string group = b.name + "/";
+  create_path((group + "rows").c_str(), file_id);
+
+  const long long rows = b.global_rows, cols = b.global_cols, blocks = total;
+  write_value_hdf5(file_id, dxpl, group + "rows", H5T_NATIVE_LLONG, &rows);
+  write_value_hdf5(file_id, dxpl, group + "cols", H5T_NATIVE_LLONG, &cols);
+  write_value_hdf5(file_id, dxpl, group + "dim", H5T_NATIVE_INT, &b.dim);
+  {
+    // The attributes op_get_const_hdf5 reads without MPI.
+    hid_t dset = H5Dopen(file_id, (group + "dim").c_str(), H5P_DEFAULT);
+    const hsize_t one = 1;
+    const int length = 1;
+    hid_t space = H5Screate_simple(1, &one, NULL);
+    hid_t attr = H5Acreate(dset, "dim", H5T_NATIVE_INT, space, H5P_DEFAULT, H5P_DEFAULT);
+    H5Awrite(attr, H5T_NATIVE_INT, &length);
+    H5Aclose(attr);
+    H5Sclose(space);
+    space = H5Screate(H5S_SCALAR);
+    hid_t type = H5Tcopy(H5T_C_S1);
+    H5Tset_size(type, 3);
+    attr = H5Acreate(dset, "type", type, space, H5P_DEFAULT, H5P_DEFAULT);
+    H5Awrite(attr, type, "int");
+    H5Aclose(attr);
+    H5Tclose(type);
+    H5Sclose(space);
+    H5Dclose(dset);
+  }
+  write_value_hdf5(file_id, dxpl, group + "blocks", H5T_NATIVE_LLONG, &blocks);
+
+  // Indices as int where they fit: op_decl_map_hdf5 reads either.
+  const hsize_t count = b.rows.size();
+  const bool wide = std::max(b.global_rows, b.global_cols) > INT_MAX;
+  const std::pair<const char *, const std::vector<idx_g_t> *> maps[] = {
+      {"block-->row", &b.rows}, {"block-->col", &b.cols}};
+  for (const auto &[name, numbers] : maps) {
+    if (wide) {
+      std::vector<long long> values(numbers->begin(), numbers->end());
+      write_rows_hdf5(file_id, dxpl, group + name, H5T_NATIVE_LLONG, values.data(), count, 1,
+                      first, total);
+    } else {
+      std::vector<int> values(numbers->begin(), numbers->end());
+      write_rows_hdf5(file_id, dxpl, group + name, H5T_NATIVE_INT, values.data(), count, 1,
+                      first, total);
+    }
+  }
+  write_rows_hdf5(file_id, dxpl, group + "values", H5T_NATIVE_DOUBLE, b.values.data(), count,
+                  (hsize_t)b.dim * b.dim, first, total);
+}
+#endif
