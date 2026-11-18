@@ -1,5 +1,10 @@
 @PACKAGE_INIT@
 
+# The installed layout, resolved before any dependency is found: a
+# dependency's own package config (HDF5's) resets PACKAGE_PREFIX_DIR.
+set(_op2_translator_dir "@PACKAGE_OP2_INSTALL_TRANSLATORDIR@")
+set(_op2_include_dir "@PACKAGE_OP2_INSTALL_INCLUDEDIR@")
+
 include(CMakeFindDependencyMacro)
 
 # What this OP2 was built with; only what's used gets re-found below.
@@ -168,12 +173,14 @@ include("${CMAKE_CURRENT_LIST_DIR}/OP2Targets.cmake")
 #
 # The @PACKAGE_*@ paths resolve against PACKAGE_PREFIX_DIR via
 # configure_package_config_file()'s PATH_VARS, independent of install layout.
-set(_op2_translator_pkg_dir "@PACKAGE_OP2_INSTALL_TRANSLATORDIR@/pkg")
-set(_op2_translator_reqs_file "@PACKAGE_OP2_INSTALL_TRANSLATORDIR@/requirements.txt")
+set(_op2_translator_pkg_dir "${_op2_translator_dir}/pkg")
+set(_op2_translator_reqs_file "${_op2_translator_dir}/requirements.txt")
 include("${CMAKE_CURRENT_LIST_DIR}/OP2TranslatorProbe.cmake")
 
 # Plain path, not a genex: the translator consumes it at configure time.
-set(OP2_INCLUDE_DIR "@PACKAGE_OP2_INSTALL_INCLUDEDIR@" CACHE INTERNAL "")
+set(OP2_INCLUDE_DIR "${_op2_include_dir}" CACHE INTERNAL "")
+unset(_op2_translator_dir)
+unset(_op2_include_dir)
 
 include("${CMAKE_CURRENT_LIST_DIR}/OP2AppSupport.cmake")
 
