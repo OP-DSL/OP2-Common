@@ -42,6 +42,29 @@ A kernel sees each block as `double *A`, indexed `A[r * NV + c]`. For
 - `op_solver_set_pc(s, fn, ctx)` uses par loops as the preconditioner.
 - `op_solver_set_operator(s, fn, ctx)` applies A matrix-free.
 
+## Writing and reading systems (HDF5)
+
+`op_mat_write_hdf5(A, file)` writes A as OP2 objects in a group named A: the
+row and column sets' sizes (`A/rows`, `A/cols`), `A/dim`, the blocks as a set
+(`A/blocks`) with maps to their row and column (`A/block-->row`,
+`A/block-->col`) and their values as a dat (`A/values`, d × d row major).
+Rows and columns are numbered as OP2's files number the sets (declaration
+order), whatever the partition, so `op_fetch_data_hdf5_file_path(b, file,
+"A/b")` writes the right-hand side in the same order. The implicit proxy's
+`-write FILE` writes A, `A/b` and its solution `A/x`.
+
+`apps/c/solve_hdf5` reads such a file with OP2's HDF5 declarations on any
+number of ranks, rebuilds A with `op_arg_mat` loops (the diagonal blocks
+through one map on both sides, as diagonal-first formats need), solves it in
+any library with the configured solver, and checks the true residual (A read
+back from solver memory) and the stored solution.
+
+```sh
+mpirun -n 2 implicit4_mpi_seq -init bump -write system.h5 ...    # PETSc, say
+OP_SOLVE_CONFIG='{"library": "hypre"}' mpirun -n 3 solve_hdf5_4_mpi_cuda \
+  -file system.h5 -config config.json -solver heat -check 1e-9 -check-solution 1e-8
+```
+
 ## Configuration (JSON)
 
 The sources merge as a JSON merge patch, in order: each
@@ -112,7 +135,9 @@ complete example.
 | `translator-v2/.../cpp/parser.py`, `kernels.py`, `op.py`, `templates/{cpp/seq,cpu,gpu}/loop_host*.jinja` | the translator: `op_arg_mat` parsing and `BlockPtr` kernel parameters for seq, openmp, cuda and hip (legacy targets reject matrix blocks) |
 | `cmake/OP2Solve.cmake` | `OP2_ENABLE_{PETSC,HYPRE,GINKGO,AMGX,ROCALUTION,SOLVE_MOCK}` |
 | `apps/c/implicit/` | proxy app: implicit coupled heat equations with NV components (`OP2_IMPLICIT_NV`). Options: `-mesh`, `-reorder`, `-pc`, `-partition`, `-check`, `-timing` |
-| `tests/solve/` | CTest (label `solve`): each library × variant × case, every format, `config.json` |
+| `apps/c/solve_hdf5/` | test vehicle: solves a system written by `op_mat_write_hdf5` (`-file`, `-matrix`, `-solver`, `-partition`, `-check`, `-check-solution`) |
+| `op2/src/externlib/op_hdf5_common.cpp`, `op_hdf5.cpp`, `src/mpi/op_mpi_hdf5.cpp` | `op_mat_write_hdf5`, over `op::solve::owned_blocks` (`op2/solve/blocks.h`) |
+| `tests/solve/` | CTest (label `solve`): each library × variant × case, every format, `config.json`; each library's written system solved again, and every `solve_hdf5` variant × library |
 
 ## Build and test
 
@@ -129,3 +154,5 @@ complete example.
 - Segregated or multiple-block-size solves.
 - HIP builds of the libraries.
 - The SPLISS backend.
+- `solve_hdf5` reads int block indices only; a system past 2^31 rows is
+  written with 64-bit ones.

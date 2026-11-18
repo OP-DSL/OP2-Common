@@ -31,6 +31,7 @@ set(_formats_rocalution "mcsr={\"format\":\"mcsr\"}" "bcsr={\"format\":\"bcsr\"}
     "ell={\"format\":\"ell\"}")
 set(_formats_amgx "bcsr-diag={\"format\":\"bcsr\",\"external_diagonal\":true}" "csr={\"format\":\"csr\"}")
 set(_config ${CMAKE_CURRENT_SOURCE_DIR}/config.json)
+set(_mpi_run ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG})
 
 # AmgX solves on the device only, and takes no par-loop preconditioner.
 set(_device_only amgx)
@@ -102,6 +103,78 @@ foreach(_nv IN LISTS OP2_IMPLICIT_NV)
                         "OP_SOLVE_CONFIG={\"library\":\"${_lib}\",\"matrices\":{\"A\":${_matrix}}};OMP_NUM_THREADS=2")
                 endforeach()
             endforeach()
+        endforeach()
+    endforeach()
+endforeach()
+
+# A system written by op_mat_write_hdf5 and solved again by solve_hdf5: each
+# library writes the proxy's last system from its storage on two randomly
+# partitioned ranks (and from the device), and solve_hdf5 solves each file;
+# every variant of solve_hdf5 solves the first library's file with each
+# library, on three randomly partitioned ranks under MPI. Each solve must
+# reach the written solution.
+foreach(_nv IN LISTS OP2_IMPLICIT_NV)
+    set(_first "")
+    foreach(_lib IN LISTS _libs)
+        foreach(_writer mpi_seq mpi_cuda mpi_hip)
+            set(_target implicit${_nv}_${_writer})
+            if(NOT TARGET ${_target} OR NOT TARGET solve_hdf5_${_nv}_seq)
+                continue()
+            endif()
+            if(_lib IN_LIST _device_only AND NOT _writer MATCHES "cuda|hip")
+                continue()
+            endif()
+            set(_file ${CMAKE_CURRENT_BINARY_DIR}/system${_nv}_${_writer}_${_lib}.h5)
+            set(_write ${_target}_${_lib}_write)
+            add_test(NAME ${_write}
+                COMMAND ${_mpi_run} 2 ${MPIEXEC_PREFLAGS} $<TARGET_FILE:${_target}>
+                -n 24 -steps 3 -init bump -partition random -config ${_config} -check 1e-9
+                -write ${_file})
+            set_tests_properties(${_write} PROPERTIES PROCESSORS 4 LABELS "solve" TIMEOUT 300
+                FIXTURES_SETUP ${_write}
+                ENVIRONMENT "OP_SOLVE_CONFIG={\"library\":\"${_lib}\"};OMP_NUM_THREADS=2")
+            set(_read solve_hdf5_${_nv}_seq_from_${_writer}_${_lib})
+            set(_reader solve_hdf5_${_nv}_seq)
+            if(_lib IN_LIST _device_only)
+                string(REPLACE "mpi_" "" _reader solve_hdf5_${_nv}_${_writer})
+            endif()
+            add_test(NAME ${_read} COMMAND $<TARGET_FILE:${_reader}> -file ${_file}
+                -config ${_config} -solver heat -check 1e-9 -check-solution 1e-8)
+            set_tests_properties(${_read} PROPERTIES LABELS "solve" TIMEOUT 300
+                FIXTURES_REQUIRED ${_write}
+                ENVIRONMENT "OP_SOLVE_CONFIG={\"library\":\"${_lib}\"}")
+            if(_first STREQUAL "" AND _writer STREQUAL "mpi_seq")
+                set(_first ${_write})
+                set(_first_file ${_file})
+            endif()
+        endforeach()
+    endforeach()
+    if(_first STREQUAL "")
+        continue()
+    endif()
+    foreach(_variant seq genseq openmp cuda hip mpi_seq mpi_genseq mpi_openmp mpi_cuda mpi_hip)
+        set(_target solve_hdf5_${_nv}_${_variant})
+        if(NOT TARGET ${_target})
+            continue()
+        endif()
+        set(_cmd $<TARGET_FILE:${_target}>)
+        set(_procs 2)
+        set(_partition "")
+        if(_variant MATCHES "^mpi_")
+            set(_cmd ${_mpi_run} 3 ${MPIEXEC_PREFLAGS} $<TARGET_FILE:${_target}>)
+            set(_procs 3)
+            set(_partition -partition random)
+        endif()
+        foreach(_lib IN LISTS _libs)
+            if(_lib IN_LIST _device_only AND NOT _variant MATCHES "cuda|hip")
+                continue()
+            endif()
+            set(_test ${_target}_${_lib})
+            add_test(NAME ${_test} COMMAND ${_cmd} -file ${_first_file} ${_partition}
+                -config ${_config} -solver heat -check 1e-9 -check-solution 1e-8)
+            set_tests_properties(${_test} PROPERTIES PROCESSORS ${_procs} LABELS "solve"
+                TIMEOUT 300 FIXTURES_REQUIRED ${_first}
+                ENVIRONMENT "OP_SOLVE_CONFIG={\"library\":\"${_lib}\"};OMP_NUM_THREADS=2")
         endforeach()
     endforeach()
 endforeach()

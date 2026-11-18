@@ -63,6 +63,9 @@ void op_solver_set_pc_mat(op_solver s, op_mat P);
 typedef void (*op_apply_fn)(op_dat in, op_dat out, void *ctx);
 void op_solver_set_pc(op_solver s, op_apply_fn apply, void *ctx);
 void op_solver_set_operator(op_solver s, op_apply_fn apply, void *ctx);
+
+/* A's blocks to an HDF5 file as OP2 objects (section 7.1). */
+void op_mat_write_hdf5(op_mat A, char const *file);
 ```
 
 ### Configuration
@@ -330,6 +333,39 @@ ordinary OP2 code with matrix access, and the library only sees an operator.
   kernel parameter (seq, openmp, cuda, hip; the legacy targets reject matrix
   blocks).
 - `apps/c/implicit`: the proxy app (section 8).
+- `apps/c/solve_hdf5`: a written system solved again (section 7.1).
+
+### 7.1 Writing and reading systems
+
+`op_mat_write_hdf5(A, file)` writes a matrix so that OP2's own HDF5
+declarations read it back, on any number of ranks and with any partitioner:
+in a group named A, the row and column sets' global sizes (`rows`, `cols`)
+and `dim` as one-element datasets, as OP2 writes sets and constants; the
+blocks as a set (`blocks`) with one-column maps to their row and column
+(`block-->row`, `block-->col`, int unless a set passes 2^31) and their
+values as a dat (`values`, d × d row major). Rows and columns carry the
+sets' original numbering (`op_mpi_original_index`: declaration order, as
+`op_fetch_data_hdf5` writes dats), so a right-hand side or solution written
+with `op_fetch_data_hdf5_file_path` lines up.
+
+The layer gives each rank's owned blocks (`op::solve::owned_blocks`,
+`op2/solve/blocks.h`): its rows' original numbers, its columns' (a halo
+column's through one exchange over a pair's column map, matched to the
+off-diagonal part's `garray`), and the values read through the layout from
+the regions, downloaded first on the device, whichever library owns them.
+The writer itself is in the HDF5 sources (`op_hdf5_common.cpp`), serial in
+`op2_hdf5` and collective hyperslabs in the MPI libraries.
+
+`apps/c/solve_hdf5` reads the blocks' rows, columns and values as dats
+(before partitioning a rank holds a range of them in the file's numbering),
+declares the diagonal and the off-diagonal blocks as sets of their own
+(a diagonal block only through one map on both sides, which a
+diagonal-first format needs), partitions by the blocks' graph or at random,
+rebuilds A with one `op_arg_mat` loop over each and solves it. The true
+residual reads A back from solver memory; `-check-solution` compares with
+the written solution. CTest writes the proxy's system from every library
+(two randomly partitioned ranks, and from the device) and solves each file,
+and solves one file with every variant × library, three ranks under MPI.
 
 ## 8. Proxy app
 

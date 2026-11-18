@@ -12,7 +12,7 @@
 //   implicit [-n N] [-steps S] [-dt DT] [-pc lib|bjacobi] [-op assembled|matfree]
 //            [-reassemble 0|1] [-init mode|bump] [-config FILE] [-diags N]
 //            [-pc neumann -terms M] [-pmat decoupled] [-partition kway|random] [-reorder 1]
-//            [-mesh FILE] [-timing 1] [-check TOL]
+//            [-mesh FILE] [-timing 1] [-check TOL] [-write FILE]
 //
 // The solver layer's configuration (op_solve_set_config, then OP_SOLVE_CONFIG
 // over it) comes from -config: matrices A and P, and the solver heat, or
@@ -34,6 +34,10 @@
 // coordinates by default, or RCM), in place of the random numbering; the MPI
 // variants reorder, the others warn.
 //
+// -write FILE writes the last step's system to an HDF5 file: the matrix
+// (op_mat_write_hdf5, group A), its right-hand side as A/b and the solution
+// as A/x, which apps/c/solve_hdf5 reads back and solves.
+//
 // -mesh FILE takes the nodes and edges of an MG-CFD or airfoil mesh (HDF5)
 // in place of the grid, in the file's order: the same operator on the mesh's
 // graph, with h^2 = 1 / nodes^(2 / dim) and no boundary, from the bump (the
@@ -41,6 +45,9 @@
 
 #include "op_seq.h"
 #include "op_solve.h"
+#ifdef IMPLICIT_HDF5
+#include "op_hdf5.h"
+#endif
 
 #include "implicit_mesh.h"
 
@@ -455,6 +462,19 @@ int main(int argc, char **argv) {
     for (int s = 0; s < steps; s++)
         discrete = mat_vec(step_inverse, discrete);
     std::vector<double> continuous = mat_vec(expm(generator, steps * dt), std::vector<double>(w, w + NV));
+
+    const char *write = option(argc, argv, "-write", NULL);
+    if (write != NULL) {
+#ifdef IMPLICIT_HDF5
+        op_mat_write_hdf5(A, write);
+        op_fetch_data_hdf5_file_path(p_b, write, "A/b");
+        op_fetch_data_hdf5_file_path(p_u, write, "A/x");
+#else
+        op_printf("implicit: -write needs a build with HDF5\n");
+        op_exit();
+        return 1;
+#endif
+    }
 
     // The last step's true residual, through the matrix-free operator.
     matfree(p_u, p_ax, &ctx);
