@@ -9,7 +9,22 @@
 //
 //   solve_hdf5 -file FILE [-matrix A] [-config FILE] [-solver solve]
 //              [-partition kway|random] [-check TOL] [-check-solution TOL]
+//              [-cases FILE] [-repeat N] [-from K] [-csv FILE] [-chunks N] [-release 0]
 //              [-diags N] [-timing 1]
+//
+// -cases FILE solves the system once per line, "label matrix solver" (blank
+// lines and # comments skipped): matrix and solver name the configuration's
+// matrices and solvers sections, so one run, reading the file once, tries any
+// number of libraries, storage formats and solver settings. A matrix is built
+// the first time a case names it and freed after the last; each solve starts
+// from zero and runs -repeat times (the first includes the library's setup,
+// the best of the rest is the solve proper). Each case prints a line, and
+// goes to -csv FILE (appended) with the system's name; -from K resumes at
+// case K after a run a configuration error ended. The blocks' values are kept
+// in -chunks sets (default 8); when the cases name one matrix each chunk is freed
+// from the device once it is in the matrix (-release 0 keeps them), so the
+// values are not resident beside it: at tens of millions of rows that is the
+// matrix's own size again.
 //
 // -check fails the run on a true relative residual above TOL, or a solve that
 // did not converge; -check-solution on a solution further than TOL from the
@@ -25,6 +40,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
+#include <fstream>
+#include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -101,15 +120,44 @@ int main(int argc, char **argv) {
         to.insert(to.end(), value + (size_t)e * NV * NV, value + (size_t)(e + 1) * NV * NV);
     }
     op_map block_pair = op_decl_map(blocks, rows, 2, pairs.data(), "block-->pair");
-    op_set diag = op_decl_set((int)diag_rows.size(), "diagonal_blocks");
-    op_map diag_row = op_decl_map(diag, rows, 1, diag_rows.data(), "diagonal_block-->row");
-    op_dat diag_value =
-        op_decl_dat(diag, NV * NV, "double", diag_values.data(), "diagonal_values");
-    op_set offd = op_decl_set((int)offd_rows.size(), "offdiagonal_blocks");
-    op_map offd_row = op_decl_map(offd, rows, 1, offd_rows.data(), "offdiagonal_block-->row");
-    op_map offd_col = op_decl_map(offd, rows, 1, offd_cols.data(), "offdiagonal_block-->col");
-    op_dat offd_value =
-        op_decl_dat(offd, NV * NV, "double", offd_values.data(), "offdiagonal_values");
+
+    // The blocks' values in chunks, each a set of its own with its dat, so a
+    // run that builds one matrix can free a chunk's device copy once its loop
+    // has put it in: the values are not resident beside the matrix.
+    struct Chunk {
+        op_set set;
+        op_map row, col;   // col is row for the diagonal blocks
+        op_dat value;
+        bool diagonal;
+    };
+    std::vector<Chunk> chunks;
+    const int nchunks = std::max(1, atoi(option(argc, argv, "-chunks", "8")));
+    for (int kind = 0; kind < 2; kind++) {
+        const bool diagonal = kind == 0;
+        const std::vector<int>& r = diagonal ? diag_rows : offd_rows;
+        const std::vector<int>& c = diagonal ? diag_rows : offd_cols;
+        std::vector<double>& v = diagonal ? diag_values : offd_values;
+        for (int k = 0; k < nchunks; k++) {
+            const size_t first = r.size() * k / nchunks, last = r.size() * (k + 1) / nchunks;
+            const std::string tag = std::string(diagonal ? "diagonal" : "offdiagonal") + "_" +
+                                    std::to_string(k);
+            Chunk ch;
+            ch.diagonal = diagonal;
+            ch.set = op_decl_set((int)(last - first), (tag + "_blocks").c_str());
+            ch.row = op_decl_map(ch.set, rows, 1, (int *)r.data() + first,
+                                 (tag + "_block-->row").c_str());
+            ch.col = diagonal ? ch.row
+                              : op_decl_map(ch.set, rows, 1, (int *)c.data() + first,
+                                            (tag + "_block-->col").c_str());
+            ch.value = op_decl_dat(ch.set, NV * NV, "double", v.data() + first * NV * NV,
+                                   (tag + "_values").c_str());
+            chunks.push_back(ch);
+        }
+    }
+    std::vector<double>().swap(diag_values);
+    std::vector<double>().swap(offd_values);
+    // The file's values have been taken apart: they are not partitioned and kept.
+    op_free_dat_temp_char(values);
 
     if (strcmp(option(argc, argv, "-partition", "kway"), "random") == 0)
         op_partition("RANDOM", NULL, rows, NULL, NULL);
@@ -120,77 +168,192 @@ int main(int argc, char **argv) {
     const char *config = option(argc, argv, "-config", NULL);
     if (config != NULL)
         op_solve_set_config(config);
-    op_map rowmaps[2] = {diag_row, offd_row}, colmaps[2] = {diag_row, offd_col};
-    op_sparsity sp = op_decl_sparsity(rows, rows, 2, rowmaps, colmaps, matrix.c_str());
-    op_mat A = op_decl_mat(sp, NV, "double", matrix.c_str());
-    op_solver solver = op_decl_solver(A, option(argc, argv, "-solver", "solve"));
+    std::vector<op_map> rowmaps, colmaps;
+    for (const Chunk& ch : chunks) {
+        rowmaps.push_back(ch.row);
+        colmaps.push_back(ch.col);
+    }
+    op_sparsity sp = op_decl_sparsity(rows, rows, (int)chunks.size(), rowmaps.data(),
+                                      colmaps.data(), matrix.c_str());
 
-    double cpu, t0, t1, t2;
-    op_timers(&cpu, &t0);
-    op_mat_zero(A);
-    op_par_loop(add_block, "add_diagonal_block", diag,
-                op_arg_dat(diag_value, -1, OP_ID, NV * NV, "double", OP_READ),
-                op_arg_mat(A, 0, diag_row, 0, diag_row, NV, "double", OP_INC));
-    op_par_loop(add_block, "add_offdiagonal_block", offd,
-                op_arg_dat(offd_value, -1, OP_ID, NV * NV, "double", OP_READ),
-                op_arg_mat(A, 0, offd_row, 0, offd_col, NV, "double", OP_INC));
-    op_mat_assemble(A);
-    op_timers(&cpu, &t1);
-    const int converged = op_solve(solver, b, x);
-    op_timers(&cpu, &t2);
-    int iterations;
-    double residual;
-    op_solver_stats(solver, &iterations, &residual);
+    struct Case {
+        std::string label, matrix, solver;
+    };
+    std::vector<Case> cases;
+    if (const char *list = option(argc, argv, "-cases", NULL)) {
+        std::ifstream in(list);
+        std::string line;
+        while (std::getline(in, line)) {
+            std::istringstream words(line);
+            Case c;
+            if (words >> c.label && c.label[0] != '#' && words >> c.matrix >> c.solver)
+                cases.push_back(c);
+        }
+        if (cases.empty()) {
+            op_printf("solve_hdf5: no cases in %s\n", list);
+            op_exit();
+            return 1;
+        }
+    } else {
+        const std::string solver = option(argc, argv, "-solver", "solve");
+        cases.push_back({solver, matrix, solver});
+    }
+    const int repeat = std::max(1, atoi(option(argc, argv, "-repeat", "1")));
+    const int from = atoi(option(argc, argv, "-from", "0"));
+    const char *csv = option(argc, argv, "-csv", NULL);
+    const std::string path = file;
+    const std::string system = path.substr(path.find_last_of('/') + 1);
 
-    op_par_loop(zero_vector, "zero_vector", rows,
-                op_arg_dat(ax, -1, OP_ID, NV, "double", OP_WRITE));
-    op_par_loop(block_product, "diagonal_block_product", diag,
-                op_arg_mat(A, 0, diag_row, 0, diag_row, NV, "double", OP_READ),
-                op_arg_dat(x, 0, diag_row, NV, "double", OP_READ),
-                op_arg_dat(ax, 0, diag_row, NV, "double", OP_INC));
-    op_par_loop(block_product, "offdiagonal_block_product", offd,
-                op_arg_mat(A, 0, offd_row, 0, offd_col, NV, "double", OP_READ),
-                op_arg_dat(x, 0, offd_col, NV, "double", OP_READ),
-                op_arg_dat(ax, 0, offd_row, NV, "double", OP_INC));
-    double r2 = 0.0, b2 = 0.0;
-    op_par_loop(residual_norms, "residual_norms", rows,
-                op_arg_dat(ax, -1, OP_ID, NV, "double", OP_READ),
-                op_arg_dat(b, -1, OP_ID, NV, "double", OP_READ),
-                op_arg_gbl(&r2, 1, "double", OP_INC),
-                op_arg_gbl(&b2, 1, "double", OP_INC));
-    const double true_residual = b2 > 0.0 ? sqrt(r2 / b2) : sqrt(r2);
+    std::map<std::string, int> last_use;
+    for (size_t k = 0; k < cases.size(); k++)
+        last_use[cases[k].matrix] = (int)k;
 
-    double emax = 0.0, refmax = 0.0;
-    if (reference != NULL)
-        op_par_loop(solution_error, "solution_error", rows,
-                    op_arg_dat(x, -1, OP_ID, NV, "double", OP_READ),
-                    op_arg_dat(reference, -1, OP_ID, NV, "double", OP_READ),
-                    op_arg_gbl(&emax, 1, "double", OP_MAX),
-                    op_arg_gbl(&refmax, 1, "double", OP_MAX));
-    const double error = refmax > 0.0 ? emax / refmax : emax;
+    // A run that builds one matrix needs the values only for that build: each
+    // chunk is freed once its loop has run (-release 0 keeps them).
+    const bool release = atoi(option(argc, argv, "-release", "1")) != 0 && last_use.size() == 1;
+    bool values_gone = false;
 
-    op_printf("matrix %s from %s: %lld rows of %d x %d blocks, %lld blocks\n", matrix.c_str(),
-              file, (long long)op_get_size(rows), NV, NV, (long long)op_get_size(blocks));
-    op_printf("solve: %d iterations, residual %.3e, %s; assembly %.4f s, solve %.4f s\n",
-              iterations, residual, converged ? "converged" : "NOT converged", t1 - t0,
-              t2 - t1);
-    op_printf("true relative residual: %.3e\n", true_residual);
-    if (reference != NULL)
-        op_printf("against the reference solution: max error %.3e of its largest entry\n",
-                  error);
-
+    op_mat A = NULL;
+    std::string built;
+    double matrix_mib = 0.0;
+    double assembly = 0.0;
     bool failed = false;
     const double tolerance = atof(option(argc, argv, "-check", "0"));
-    if (tolerance > 0 && (!converged || !(true_residual <= tolerance))) {
-        op_printf("check failed: true residual %.3e, tolerance %.1e\n", true_residual,
-                  tolerance);
-        failed = true;
-    }
     const double solution_tolerance = atof(option(argc, argv, "-check-solution", "0"));
-    if (solution_tolerance > 0 && (reference == NULL || !(error <= solution_tolerance))) {
-        op_printf("check failed: solution error %.3e, tolerance %.1e\n", error,
-                  solution_tolerance);
-        failed = true;
+
+    op_printf("matrix %s from %s: %lld rows of %d x %d blocks, %lld blocks; %d cases\n",
+              matrix.c_str(), file, (long long)op_get_size(rows), NV, NV,
+              (long long)op_get_size(blocks), (int)cases.size());
+    if (csv != NULL && op_is_root()) {
+        std::ifstream probe(csv);
+        if (!probe.good()) {
+            std::ofstream out(csv);
+            out << "system,case,matrix,solver,converged,iterations,residual,true_residual,"
+                   "solution_error,assembly_s,first_s,best_s,solver_device_mib,"
+                   "matrix_device_mib\n";
+        }
+    }
+
+    for (size_t k = from; k < cases.size(); k++) {
+        const Case& c = cases[k];
+        double cpu, t0, t1;
+        op_printf("[%d/%d] %s: matrix %s, solver %s\n", (int)k + 1, (int)cases.size(),
+                  c.label.c_str(), c.matrix.c_str(), c.solver.c_str());
+        fflush(stdout);
+        if (A == NULL || built != c.matrix) {
+            if (A != NULL)
+                op_mat_free(A);
+            if (values_gone) {
+                op_printf("solve_hdf5: matrix %s needs the values, freed after the first build "
+                          "(-release 0)\n", c.matrix.c_str());
+                op_exit();
+                return 1;
+            }
+            const size_t memory_before = op_solve_device_memory();
+            op_timers(&cpu, &t0);
+            A = op_decl_mat(sp, NV, "double", c.matrix.c_str());
+            op_mat_zero(A);
+            for (Chunk& ch : chunks) {
+                if (ch.diagonal)
+                    op_par_loop(add_block, "add_diagonal_block", ch.set,
+                                op_arg_dat(ch.value, -1, OP_ID, NV * NV, "double", OP_READ),
+                                op_arg_mat(A, 0, ch.row, 0, ch.row, NV, "double", OP_INC));
+                else
+                    op_par_loop(add_block, "add_offdiagonal_block", ch.set,
+                                op_arg_dat(ch.value, -1, OP_ID, NV * NV, "double", OP_READ),
+                                op_arg_mat(A, 0, ch.row, 0, ch.col, NV, "double", OP_INC));
+                if (release) {
+                    op_free_dat_temp_char(ch.value);
+                    ch.value = NULL;
+                }
+            }
+            values_gone = release;
+            op_mat_assemble(A);
+            matrix_mib = ((double)op_solve_device_memory() - (double)memory_before) / 1048576.0;
+            op_timers(&cpu, &t1);
+            assembly = t1 - t0;
+            built = c.matrix;
+        }
+        const size_t device_before = op_solve_device_memory();
+        op_solver solver = op_decl_solver(A, c.solver.c_str());
+
+        int converged = 0, iterations = 0;
+        double residual = 0.0, first = 0.0, best = 0.0;
+        for (int r = 0; r < repeat; r++) {
+            op_par_loop(zero_vector, "zero_solution", rows,
+                        op_arg_dat(x, -1, OP_ID, NV, "double", OP_WRITE));
+            op_timers(&cpu, &t0);
+            converged = op_solve(solver, b, x);
+            op_timers(&cpu, &t1);
+            if (r == 0)
+                first = t1 - t0;
+            else
+                best = r == 1 ? t1 - t0 : std::min(best, t1 - t0);
+            op_solver_stats(solver, &iterations, &residual);
+        }
+        if (repeat == 1)
+            best = first;
+        const double solver_mib =
+            ((double)op_solve_device_memory() - (double)device_before) / 1048576.0;
+
+        op_par_loop(zero_vector, "zero_product", rows,
+                    op_arg_dat(ax, -1, OP_ID, NV, "double", OP_WRITE));
+        for (const Chunk& ch : chunks) {
+            if (ch.diagonal)
+                op_par_loop(block_product, "diagonal_block_product", ch.set,
+                            op_arg_mat(A, 0, ch.row, 0, ch.row, NV, "double", OP_READ),
+                            op_arg_dat(x, 0, ch.row, NV, "double", OP_READ),
+                            op_arg_dat(ax, 0, ch.row, NV, "double", OP_INC));
+            else
+                op_par_loop(block_product, "offdiagonal_block_product", ch.set,
+                            op_arg_mat(A, 0, ch.row, 0, ch.col, NV, "double", OP_READ),
+                            op_arg_dat(x, 0, ch.col, NV, "double", OP_READ),
+                            op_arg_dat(ax, 0, ch.row, NV, "double", OP_INC));
+        }
+        double r2 = 0.0, b2 = 0.0;
+        op_par_loop(residual_norms, "residual_norms", rows,
+                    op_arg_dat(ax, -1, OP_ID, NV, "double", OP_READ),
+                    op_arg_dat(b, -1, OP_ID, NV, "double", OP_READ),
+                    op_arg_gbl(&r2, 1, "double", OP_INC),
+                    op_arg_gbl(&b2, 1, "double", OP_INC));
+        const double true_residual = b2 > 0.0 ? sqrt(r2 / b2) : sqrt(r2);
+
+        double emax = 0.0, refmax = 0.0;
+        if (reference != NULL)
+            op_par_loop(solution_error, "solution_error", rows,
+                        op_arg_dat(x, -1, OP_ID, NV, "double", OP_READ),
+                        op_arg_dat(reference, -1, OP_ID, NV, "double", OP_READ),
+                        op_arg_gbl(&emax, 1, "double", OP_MAX),
+                        op_arg_gbl(&refmax, 1, "double", OP_MAX));
+        const double error = refmax > 0.0 ? emax / refmax : emax;
+
+        op_printf("  -> %-28s %3d its, residual %.2e, true %.2e, error %.1e, %s; "
+                  "first %.4f s, best %.4f s, solver %.0f MiB\n",
+                  c.label.c_str(), iterations, residual, true_residual, error,
+                  converged ? "converged" : "NOT converged", first, best, solver_mib);
+        if (csv != NULL && op_is_root()) {
+            std::ofstream out(csv, std::ios::app);
+            out << system << ',' << c.label << ',' << c.matrix << ',' << c.solver << ','
+                << converged << ',' << iterations << ',' << residual << ','
+                << true_residual << ',' << error << ',' << assembly << ',' << first << ','
+                << best << ',' << solver_mib << ',' << matrix_mib << '\n';
+        }
+        if (tolerance > 0 && (!converged || !(true_residual <= tolerance))) {
+            op_printf("check failed: true residual %.3e, tolerance %.1e\n", true_residual,
+                      tolerance);
+            failed = true;
+        }
+        if (solution_tolerance > 0 && (reference == NULL || !(error <= solution_tolerance))) {
+            op_printf("check failed: solution error %.3e, tolerance %.1e\n", error,
+                      solution_tolerance);
+            failed = true;
+        }
+
+        op_solver_free(solver);
+        if (last_use[c.matrix] == (int)k) {
+            op_mat_free(A);
+            A = NULL;
+        }
     }
 
     if (atoi(option(argc, argv, "-timing", "0")))

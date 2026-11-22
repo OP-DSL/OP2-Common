@@ -718,24 +718,43 @@ void op_solve_set_config(char const *config) {
     given.emplace_back(config);
 }
 
+static void destroy_solver(op_solver s) {
+    s->lib.reset();
+    if (s->in != nullptr) {
+        op_free_dat_temp_char(s->in);
+        op_free_dat_temp_char(s->out);
+    }
+    delete s;
+}
+
+static void destroy_mat(op_mat A) {
+    A->lib.reset();
+    for (Region& r : A->regions)
+        if (r.owned)
+            release(r.data);
+    if (A->layout_d != nullptr)
+        release(A->layout_d);
+    delete A;
+}
+
+void op_solver_free(op_solver s) {
+    solvers.erase(std::find(solvers.begin(), solvers.end(), s));
+    destroy_solver(s);
+}
+
+void op_mat_free(op_mat A) {
+    for (op_solver s : solvers)
+        if (s->A == A || s->P == A)
+            fail("op_mat_free %s: solver %s still uses it", A->name.c_str(), s->name.c_str());
+    mats.erase(std::find(mats.begin(), mats.end(), A));
+    destroy_mat(A);
+}
+
 void op_solve_exit(void) {
-    for (op_solver s : solvers) {
-        s->lib.reset();
-        if (s->in != nullptr) {
-            op_free_dat_temp_char(s->in);
-            op_free_dat_temp_char(s->out);
-        }
-        delete s;
-    }
-    for (op_mat A : mats) {
-        A->lib.reset();
-        for (Region& r : A->regions)
-            if (r.owned)
-                release(r.data);
-        if (A->layout_d != nullptr)
-            release(A->layout_d);
-        delete A;
-    }
+    for (op_solver s : solvers)
+        destroy_solver(s);
+    for (op_mat A : mats)
+        destroy_mat(A);
     for (op_sparsity sp : sparsities)
         delete sp;
     solvers.clear();
@@ -943,6 +962,17 @@ int op_solve(op_solver s, op_dat b, op_dat x) {
         report_memory(("solver " + s->name + " solved").c_str());
     first = false;
     return converged ? 1 : 0;
+}
+
+size_t op_solve_device_memory(void) {
+#if OP2_SOLVE_DEVICE
+    std::size_t free, total;
+    GPU_CHECK(gpuDeviceSynchronize());
+    GPU_CHECK(gpuMemGetInfo(&free, &total));
+    return total - free;
+#else
+    return 0;
+#endif
 }
 
 void op_solver_stats(op_solver s, int *iterations, double *residual) {

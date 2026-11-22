@@ -5,6 +5,8 @@
 // library (PETSc, hypre, Ginkgo, AmgX, rocALUTION) in the memory the loops
 // run in. See SOLVERS_DESIGN.md.
 
+#include <stddef.h>
+
 #include <op_lib_core.h>
 
 #ifdef __cplusplus
@@ -96,10 +98,19 @@ void op_solver_set_pc(op_solver s, op_apply_fn apply, void *ctx);
    op_decl_solver then serves only the preconditioner. */
 void op_solver_set_operator(op_solver s, op_apply_fn apply, void *ctx);
 
+/* Free a solver, or a matrix once no solver uses it: what each holds in its
+   library (preconditioner, storage) is returned, for runs that go through many. */
+void op_solver_free(op_solver s);
+void op_mat_free(op_mat A);
+
 /* x holds the initial guess and receives the solution; b and x are dim-dim
    "double" dats on A's row and column sets. Returns 1 when converged. */
 int op_solve(op_solver s, op_dat b, op_dat x);
 void op_solver_stats(op_solver s, int *iterations, double *residual);
+/* Bytes in use on the device this rank runs on (every process's: as the
+   library reports memory), 0 in host builds. Differences between calls show
+   what a matrix or solver holds. */
+size_t op_solve_device_memory(void);
 
 #ifdef __cplusplus
 }

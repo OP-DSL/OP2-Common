@@ -112,7 +112,12 @@ endforeach()
 # partitioned ranks (and from the device), and solve_hdf5 solves each file;
 # every variant of solve_hdf5 solves the first library's file with each
 # library, on three randomly partitioned ranks under MPI. Each solve must
-# reach the written solution.
+# reach the written solution. A second test of each reader runs a case list
+# (-cases) on the same file: matrices A and B (both in the library's default
+# storage) alternate, so each is built, freed and built again, and every
+# solver is declared and freed per case, each solve repeated.
+set(_cases ${CMAKE_CURRENT_BINARY_DIR}/cases.txt)
+file(WRITE ${_cases} "# label matrix solver\nfirst A heat\nsecond B heat\nthird A heat\n")
 foreach(_nv IN LISTS OP2_IMPLICIT_NV)
     set(_first "")
     foreach(_lib IN LISTS _libs)
@@ -173,6 +178,11 @@ foreach(_nv IN LISTS OP2_IMPLICIT_NV)
             add_test(NAME ${_test} COMMAND ${_cmd} -file ${_first_file} ${_partition}
                 -config ${_config} -solver heat -check 1e-9 -check-solution 1e-8)
             set_tests_properties(${_test} PROPERTIES PROCESSORS ${_procs} LABELS "solve"
+                TIMEOUT 300 FIXTURES_REQUIRED ${_first}
+                ENVIRONMENT "OP_SOLVE_CONFIG={\"library\":\"${_lib}\"};OMP_NUM_THREADS=2")
+            add_test(NAME ${_test}_cases COMMAND ${_cmd} -file ${_first_file} ${_partition}
+                -config ${_config} -cases ${_cases} -repeat 2 -check 1e-9 -check-solution 1e-8)
+            set_tests_properties(${_test}_cases PROPERTIES PROCESSORS ${_procs} LABELS "solve"
                 TIMEOUT 300 FIXTURES_REQUIRED ${_first}
                 ENVIRONMENT "OP_SOLVE_CONFIG={\"library\":\"${_lib}\"};OMP_NUM_THREADS=2")
         endforeach()
